@@ -1,18 +1,25 @@
 name: Release
 
-# Pushing a tag vX.Y.Z builds and tests the app and creates a draft release with the archive
-# install.sh downloads: the app with rndis-tether inside. The release is published by hand; the
-# tag and its source archive are already public.
+# Builds and tests the app and releases the archive install.sh downloads: the app with the
+# latest published rndis-tether inside.
+# - Pushing a tag vX.Y.Z creates a draft release, published by hand.
+# - A published rndis-tether release starts this workflow (its app-release.yml): the next patch
+#   version with that release inside, published at once. The app's code is unchanged, and the
+#   rndis-tether release was reviewed when it was published.
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      daemon_tag:
+        description: The rndis-tether release to build in (default the latest)
+        required: false
 
 permissions:
   contents: write
 
-env:
-  # The rndis-tether release inside the app (ci.yml builds the same one).
-  DAEMON_TAG: v1.1.1
+concurrency:
+  group: release
 
 jobs:
   release:
@@ -21,30 +28,48 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The version comes from the tag (Homebrew reads it from the archive's URL), so the tag
+      # must be one that compareVersions reads, and the app must carry it. A started run takes
+      # the highest vX.Y.Z tag plus one: the app restarts only into a higher version.
+      - name: Versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DAEMON_TAG: ${{ inputs.daemon_tag }}
+        run: |
+          daemon=${DAEMON_TAG:-$(gh api repos/stlk0/rndis-tether/releases/latest --jq .tag_name)}
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            app=$GITHUB_REF_NAME
+          else
+            last=$(gh api "repos/$GITHUB_REPOSITORY/tags" --paginate --jq '.[].name' |
+              grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed 's/^v//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+            app=v$(echo "$last" | awk -F. '{ print $1 "." $2 "." $3 + 1 }')
+          fi
+          echo "$daemon" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
+          echo "$app" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
+          echo "Release $app with rndis-tether $daemon"
+          echo "APP_TAG=$app" >> "$GITHUB_ENV"
+          echo "DAEMON_TAG=$daemon" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: stlk0/rndis-tether
           ref: ${{ env.DAEMON_TAG }}
           path: build/daemon
           persist-credentials: false
-      # The version comes from the tag (Homebrew reads it from the archive's URL), so the tag
-      # must be one that compareVersions reads, and the app must carry it.
-      - name: Tag is vX.Y.Z
-        run: echo "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
       - name: Tests
         run: make test SWIFTFLAGS=-warnings-as-errors
       - name: Build
-        run: make dist SWIFTFLAGS=-warnings-as-errors VERSION="${GITHUB_REF_NAME#v}" DAEMON_SRC=build/daemon
-      - name: The app carries the tag's version and rndis-tether
+        run: make dist SWIFTFLAGS=-warnings-as-errors VERSION="${APP_TAG#v}" DAEMON_SRC=build/daemon
+      - name: The app carries its version and rndis-tether
         run: |
           app="build/RNDIS Tether.app"
           version=$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")
-          test "v$version" = "$GITHUB_REF_NAME"
+          test "v$version" = "$APP_TAG"
           test "$("$app/Contents/Helpers/rndis-tether" version)" = "rndis-tether ${DAEMON_TAG#v}"
-      - name: Draft release
+      - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --draft --title "RNDIS Tether ${GITHUB_REF_NAME#v}" \
-            --notes "Install or update: see README. Archive SHA-256: $(cut -d' ' -f1 build/rndis-tether-app-macos.tar.gz.sha256)" \
+          if [ "$GITHUB_EVENT_NAME" = push ]; then how=(--draft); else how=(--target "$GITHUB_SHA"); fi
+          gh release create "$APP_TAG" "${how[@]}" --title "RNDIS Tether ${APP_TAG#v}" \
+            --notes "With rndis-tether ${DAEMON_TAG#v} inside. Install or update: see README. Archive SHA-256: $(cut -d' ' -f1 build/rndis-tether-app-macos.tar.gz.sha256)" \
             build/rndis-tether-app-macos.tar.gz build/rndis-tether-app-macos.tar.gz.sha256
